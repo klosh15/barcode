@@ -1,12 +1,13 @@
 'use strict';
 /* Inventario v5-B · un usuario y una clave por celular · base en IndexedDB */
 
-const APP_VER = '5B-2.4.0';
+const APP_VER = '5B-2.5.0';
 const USUARIOS = ['PAOLO', 'EYMHI', 'JHIMY', 'CARLOS', 'NOHELI', 'AIXA', 'ELIZABETH', 'FERNANDO', 'JULIO', 'TEOFILA', 'WALTER', 'INVITADO'];
 const ITER = 600000;            // iteraciones PBKDF2-SHA256
 const MIN_CLAVE = 10;
 const DB_NAME = 'inventario_v5B';
-const NUEVAS = [['MARCA', 'Marca'], ['MODELO', 'Modelo'], ['TIPO', 'Tipo'], ['COLOR', 'Color'], ['SERIE', 'Serie'], ['DIMENSIONES', 'Dimensiones'], ['OTROS', 'Otros']];   // columnas opcionales de Vista2
+const NUEVAS = [['MARCA', 'Marca'], ['MODELO', 'Modelo'], ['TIPO', 'Tipo'], ['COLOR', 'Color'], ['SERIE', 'Serie'], ['DIMENSIONES', 'Dimensiones'], ['OTROS', 'Otros'], ['PARTEEQUIPO', 'Parte informática']];   // columnas opcionales (Vista2 + PARTEEQUIPO)
+const SIEMPRE = ['SERIE', 'PARTEEQUIPO'];   // la ficha las muestra aunque estén vacías
 const COLS = ['IDCodigoAntiguo', 'Descripcion', 'Nombre', 'Ubicacion', 'Ambiente', 'Baja'];
 const ESTADOS = ['Bueno', 'Regular', 'Malo', 'Chatarra', 'RAEE'];
 const SITUACIONES = ['Propuesto baja', 'Mantenimiento', 'Sobrantes', 'Disponibles para asignar'];
@@ -120,6 +121,8 @@ function nuevoEstado(maestro) {
   const bienes = new Map();
   const porInterno = new Map();
   maestro.bienes.forEach(b => { if (b.CodigoInterno) porInterno.set(normInterno(b.CodigoInterno), b.IDCodigoAntiguo); });
+  const porParte = new Map();   // Parte informática → códigos (puede repetirse: «DISTRO 2»)
+  maestro.bienes.forEach(b => { const k = limpiar(b.PARTEEQUIPO); if (k) { if (!porParte.has(k)) porParte.set(k, []); porParte.get(k).push(b.IDCodigoAntiguo); } });
   maestro.bienes.forEach(b => bienes.set(b.IDCodigoAntiguo, { ...b, Resultado: '', Nombre1: '', Ubicacion1: '', Ambiente1: '', CodigoBarras: '', Condicion: '', Estado: '', Situacion: '', Observaciones: '', FechaCaptura: 0, FechaGuardado: 0, Usuario: '', AvisoReloj: '' }));
   const nombres = new Set(maestro.catalogo.nombres), ubic = new Set(maestro.catalogo.ubicaciones), amb = new Set(maestro.catalogo.ambientes);
   const porUbic = new Map();
@@ -129,7 +132,7 @@ function nuevoEstado(maestro) {
   maestro.catalogo.pares.forEach(([u, a]) => par(u, a));
   const ord = s => [...s].filter(Boolean).sort((a, b) => a.localeCompare(b, 'es'));
   return {
-    bienes, porInterno, porBarra: new Map(), uso: new Map((maestro.catalogo.usos || []).map(([u, a, c]) => [sinTilde(u) + '|' + sinTilde(a), c])), info: maestro.info, historial: [], altas: [], ultimaCaptura: 0, relojDudoso: false,
+    bienes, porInterno, porParte, porBarra: new Map(), uso: new Map((maestro.catalogo.usos || []).map(([u, a, c]) => [sinTilde(u) + '|' + sinTilde(a), c])), info: maestro.info, historial: [], altas: [], ultimaCaptura: 0, relojDudoso: false,
     cat: { estricto: !!est.pares, nombres: ord(nombres), ubicaciones: ord(ubic), ambientes: ord(amb), porUbic: new Map([...porUbic].map(([u, s]) => [u, ord(s)])) },
   };
 }
@@ -165,7 +168,8 @@ function leerMaestro(buf, nombreArchivo) {
   if (!nombreBienes) throw new Error('El archivo no tiene hojas con datos.');
   const filas = XLSX.utils.sheet_to_json(wb.Sheets[nombreBienes], { defval: '', raw: false });
   if (!filas.length) throw new Error('La hoja «' + nombreBienes + '» está vacía.');
-  const mapa = {}; Object.keys(filas[0]).forEach(h => { mapa[sinTilde(h)] = h; });
+  const mapa = {}; Object.keys(filas[0]).forEach(h => { if (!(sinTilde(h) in mapa)) mapa[sinTilde(h)] = h; });
+  if (!mapa.parteequipo) mapa.parteequipo = mapa.parteinformatica || mapa.parteinformatico;   // alias de PARTEEQUIPO
   const colInt = ['idbienpatrimonial', 'idcodigobien', 'idbien', 'codigointerno', 'idcodigointerno', 'codinterno'].map(k => mapa[k]).find(Boolean);     // ID del bien: es lo que codifica el código de barras
   const hayCond = !!mapa.condicion, hayEst = !!mapa.estado;
   const faltan = COLS.filter(c => !mapa[sinTilde(c)]);
@@ -215,7 +219,7 @@ function leerMaestro(buf, nombreArchivo) {
 function pintarResumen(r) {
   const c = $('#setup-resumen'); c.replaceChildren();
   const filas = [['Filas leídas', r.total], ['Bienes cargados', r.bienes.length], ['Con Baja = 1', r.resumen.bajas],
-    ['Duplicados descartados', r.resumen.duplicados.length], ['Filas sin código', r.resumen.vacios], ['Con ID del bien (barras)', r.resumen.conInterno], ['Con Condición del Excel', r.bienes.filter(b => b.CondicionBase).length], ['Con Estado del Excel', r.bienes.filter(b => b.EstadoBase).length], ['Con Marca/Modelo/Serie…', r.bienes.filter(b => NUEVAS.some(([c]) => b[c])).length], ['Hoja Catálogo', r.resumen.catalogo ? 'sí' : 'no'],
+    ['Duplicados descartados', r.resumen.duplicados.length], ['Filas sin código', r.resumen.vacios], ['Con ID del bien (barras)', r.resumen.conInterno], ['Con Condición del Excel', r.bienes.filter(b => b.CondicionBase).length], ['Con Estado del Excel', r.bienes.filter(b => b.EstadoBase).length], ['Con Marca/Modelo/Serie…', r.bienes.filter(b => NUEVAS.some(([c]) => b[c])).length], ['Con Serie', r.bienes.filter(b => b.SERIE).length], ['Con Parte informática', r.bienes.filter(b => b.PARTEEQUIPO).length], ['Hoja Catálogo', r.resumen.catalogo ? 'sí' : 'no'],
     ['Hoja Personal', r.resumen.personal ? r.resumen.personal + ' nombres' : 'no'], ['Hoja UbicacionAmbiente', r.resumen.pares ? r.resumen.pares + ' pares · ' + r.resumen.conUso + ' con CONDICION' : 'no']];
   const t = el('table'); filas.forEach(([k, v]) => t.append(el('tr', {}, el('td', { text: k }), el('td', { text: String(v) }))));
   c.append(el('h2', { text: r.info.archivo }), t, el('h2', { text: 'Formatos de código' }));
@@ -384,6 +388,28 @@ function señal(tipo) {
 
 /* ---------- lectura ---------- */
 function buscarBien(c) { return S.bienes.get(c) || S.bienes.get(S.porInterno.get(normInterno(c))) || S.bienes.get(S.porBarra.get(normInterno(c))); }
+// Búsqueda por Parte informática (PARTEEQUIPO); se usa solo si el código no es IDCodigoAntiguo, ID del bien ni código de barras asociado.
+function buscarPorParte(c) { return ((S.porParte && S.porParte.get(limpiar(c))) || []).map(k => S.bienes.get(k)).filter(Boolean); }
+// Varios bienes con la misma Parte informática: el usuario elige uno.
+function elegirBien(parte, lista) {
+  return new Promise(res => {
+    const box = $('#modal-box'), cerrar = v => { $('#modal').hidden = true; res(v); };
+    const items = lista.map(b => el('button', { class: 'btn sec elegir', style: 'text-align:left;margin-top:6px', onclick: () => cerrar(b) },
+      el('b', { text: (b.CodigoInterno || b.IDCodigoAntiguo) + ' · ' + b.IDCodigoAntiguo }), el('br'),
+      el('span', { text: (b.Descripcion || '').slice(0, 70) + (b.SERIE ? ' · Serie ' + b.SERIE : '') }), el('br'),
+      el('small', { text: [b.Nombre, b.Ambiente].filter(Boolean).join(' · ') + (b.Resultado ? ' · ya inventariado' : '') })));
+    box.replaceChildren(el('h2', { text: 'Parte informática ' + parte, style: 'margin-top:0' }),
+      el('p', { text: lista.length + ' bienes tienen esta Parte informática. Elija el que tiene delante:' }),
+      el('div', { style: 'max-height:55vh;overflow:auto' }, ...items),
+      el('div', { class: 'row', style: 'margin-top:14px' }, el('button', { class: 'btn', text: 'Cancelar', onclick: () => cerrar(null) })));
+    $('#modal').hidden = false;
+  });
+}
+async function abrirPorParte(lista, codigo, capturadoEn, origen) {
+  const bien = lista.length === 1 ? lista[0] : await elegirBien(codigo, lista);
+  if (!bien) return;
+  señal(bien.Baja === '1' ? 'baja' : 'ok'); abrirFicha(bien, capturadoEn, origen, '');
+}
 let ultimo = { codigo: '', t: 0 };
 function alLeer(texto, origen) {
   if (!sesion || overlayAbierto()) return;
@@ -393,8 +419,10 @@ function alLeer(texto, origen) {
   ultimo = { codigo, t: capturadoEn };
   reiniciarInactividad();
   const bien = buscarBien(codigo);
-  if (bien) { señal(bien.Baja === '1' ? 'baja' : 'ok'); abrirFicha(bien, capturadoEn, origen, origen === 'camara' ? codigo : ''); }
-  else { señal('no'); abrirAlta(codigo, capturadoEn, origen); }
+  if (bien) { señal(bien.Baja === '1' ? 'baja' : 'ok'); abrirFicha(bien, capturadoEn, origen, origen === 'camara' ? codigo : ''); return; }
+  const porParte = buscarPorParte(codigo);
+  if (porParte.length) return abrirPorParte(porParte, codigo, capturadoEn, origen);
+  señal('no'); abrirAlta(codigo, capturadoEn, origen);
 }
 
 /* ---------- cámara ---------- */
@@ -462,7 +490,7 @@ function abrirFicha(bien, capturadoEn, origen, barra) {
   ctx = { tipo: 'bien', bien, capturadoEn, origen, barra: barra || '' };
   $('#ficha-codigo').textContent = bien.CodigoInterno || bien.IDCodigoAntiguo;
   $('#ficha-baja').hidden = bien.Baja !== '1';
-  const campos = $('#ficha-campos'); campos.replaceChildren(...(bien.CodigoInterno ? [campo('ID del bien (código de barras)', bien.CodigoInterno)] : []), campo('Código antiguo (IDCodigoAntiguo)', bien.IDCodigoAntiguo), campo('Descripción', bien.Descripcion), ...NUEVAS.filter(([c]) => bien[c]).map(([c, t]) => campo(t, bien[c])), campo('Nombre', bien.Nombre), campo('Ubicación', bien.Ubicacion), campo('Ambiente', bien.Ambiente));
+  const campos = $('#ficha-campos'); campos.replaceChildren(...(bien.CodigoInterno ? [campo('ID del bien (código de barras)', bien.CodigoInterno)] : []), campo('Código antiguo (IDCodigoAntiguo)', bien.IDCodigoAntiguo), ...SIEMPRE.map(c => campo(NUEVAS.find(n => n[0] === c)[1], bien[c])), campo('Descripción', bien.Descripcion), ...NUEVAS.filter(([c]) => bien[c] && !SIEMPRE.includes(c)).map(([c, t]) => campo(t, bien[c])), campo('Nombre', bien.Nombre), campo('Ubicación', bien.Ubicacion), campo('Ambiente', bien.Ambiente));
   $('#ficha-cap').textContent = fmt(capturadoEn);
   const br = $('#ficha-barra'); br.replaceChildren();
   if (ctx.barra && ctx.barra !== bien.IDCodigoAntiguo) br.append(campo('Código de barras leído', ctx.barra + ' (se asociará a este bien al guardar)'));
@@ -599,8 +627,9 @@ function buscarImpreso() {
   const m = $('#alta-bmsg'), v = limpiar($('#alta-impreso').value);
   if (!v) return mensaje(m, 'err', 'Escriba el código impreso en la etiqueta.');
   const bien = buscarBien(v);
-  if (!bien) return mensaje(m, 'err', 'El código impreso «' + v + '» no está en la base.');
   const { codigo, capturadoEn, origen } = ctx;
+  if (!bien) { const lp = buscarPorParte(v); if (lp.length) return abrirPorParte(lp, v, capturadoEn, origen); }
+  if (!bien) return mensaje(m, 'err', 'El código impreso «' + v + '» no está en la base.');
   señal(bien.Baja === '1' ? 'baja' : 'ok'); abrirFicha(bien, capturadoEn, origen, codigo);
 }
 
