@@ -100,3 +100,4 @@ summary{font-weight:600;padding:6px 0}
 
 .rep-tabla tr.falta td:first-child{color:var(--bad,#b3261e)}
 .rep-tabla tr.hecho td:first-child{color:var(--ok,#1b7f3b)}
+.elegir span,.elegir small{font-weight:400}

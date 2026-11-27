@@ -50,6 +50,7 @@
     <label style="display:flex;gap:8px;align-items:center;text-transform:none;font-size:14px"><input id="login-ver" type="checkbox"> Mostrar clave</label>
     <div id="login-msg"></div>
     <button id="btn-login" class="btn" style="margin-top:12px">Entrar</button>
+    <button id="btn-olvide" class="btn sec small" style="margin-top:10px">Olvidé mi clave</button>
   </div>
   <p class="muted" id="login-info"></p>
 </main>
@@ -65,6 +66,8 @@
   </div>
   <div class="page">
     <div id="main-aviso"></div>
+    <div id="main-rec"></div>
+    <div id="main-export"></div>
     <div class="camwrap">
       <video id="video" playsinline muted></video>
       <div class="retic"></div>
@@ -74,11 +77,17 @@
       <button id="btn-cam" class="btn small">Activar cámara</button>
       <button id="btn-torch" class="btn sec small">Linterna</button>
     </div>
-    <label for="manual">Digitar código o Parte informática (respaldo)</label>
-    <div class="row" style="grid-template-columns:1fr auto">
-      <input id="manual" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="64.620.0022">
+    <div class="row" style="grid-template-columns:2fr 3fr">
+      <div><label for="buscar-por">Buscar por</label>
+        <select id="buscar-por"><option value="codigo">Código</option><option value="serie">Serie</option><option value="parte">Parte informática</option></select></div>
+      <div><label for="filtro-nombre">Nombre</label>
+        <select id="filtro-nombre"><option value="">Todos los nombres</option></select></div>
+    </div>
+    <div class="row" style="grid-template-columns:1fr auto;margin-top:8px">
+      <input id="manual" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="64.620.0022" aria-label="Texto a buscar">
       <button id="btn-manual" class="btn small" style="width:auto">Buscar</button>
     </div>
+    <div id="buscar-msg"></div>
     <div class="stats" id="stats"></div>
     <button id="btn-reporte" class="btn sec" style="margin-top:10px">Reporte por persona</button>
   </div>
@@ -185,6 +194,8 @@
       <select id="sel-bloqueo"><option value="2">2 minutos</option><option value="5">5 minutos</option><option value="10">10 minutos</option><option value="15">15 minutos</option></select>
       <div style="height:10px"></div>
       <button id="btn-cambiar" class="btn sec">Cambiar mi clave</button>
+      <div style="height:8px"></div>
+      <button id="btn-recup" class="btn sec">Código de recuperación</button>
       <div style="height:8px"></div>
       <button id="btn-borrar" class="btn sec" style="color:var(--bad)">Borrar toda la base…</button>
     </div>

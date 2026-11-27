@@ -1,13 +1,18 @@
 'use strict';
 /* Inventario v5-B · un usuario y una clave por celular · base en IndexedDB */
 
-const APP_VER = '5B-2.5.0';
+const APP_VER = '5B-2.7.0';
 const USUARIOS = ['PAOLO', 'EYMHI', 'JHIMY', 'CARLOS', 'NOHELI', 'AIXA', 'ELIZABETH', 'FERNANDO', 'JULIO', 'TEOFILA', 'WALTER', 'INVITADO'];
 const ITER = 600000;            // iteraciones PBKDF2-SHA256
 const MIN_CLAVE = 10;
 const DB_NAME = 'inventario_v5B';
 const NUEVAS = [['MARCA', 'Marca'], ['MODELO', 'Modelo'], ['TIPO', 'Tipo'], ['COLOR', 'Color'], ['SERIE', 'Serie'], ['DIMENSIONES', 'Dimensiones'], ['OTROS', 'Otros'], ['PARTEEQUIPO', 'Parte informática']];   // columnas opcionales (Vista2 + PARTEEQUIPO)
-const SIEMPRE = ['SERIE', 'PARTEEQUIPO'];   // la ficha las muestra aunque estén vacías
+const SIEMPRE = ['SERIE', 'PARTEEQUIPO'];
+const OMITIR_FILTRO = ['LEON RIOS,MARLENE', 'JIMENEZ PONCE,WENDY VALERIA'];   // no aparecen en el filtro por Nombre (pedido del usuario)
+const SERIE_VACIA = new Set(['S/S', 'S/N', 'SS', 'SN', 'SINSERIE', 'S/M', '-', '--', '.', '0', 'NO', 'N/A', 'NA']);   // series de relleno: no se buscan
+const LISTA_MAX = 100;
+const EXPORT_HORAS = 4, EXPORT_REGS = 100;   // recordatorio: registros sin exportar con más de 4 h o 100 o más
+const REC_ALFABETO = 'ABCDEFGHJKMNPQRSTVWXYZ23456789';   // código de recuperación: sin 0/O, 1/I/L ni U   // máximo de bienes en la lista para elegir   // la ficha las muestra aunque estén vacías
 const COLS = ['IDCodigoAntiguo', 'Descripcion', 'Nombre', 'Ubicacion', 'Ambiente', 'Baja'];
 const ESTADOS = ['Bueno', 'Regular', 'Malo', 'Chatarra', 'RAEE'];
 const SITUACIONES = ['Propuesto baja', 'Mantenimiento', 'Sobrantes', 'Disponibles para asignar'];
@@ -111,6 +116,35 @@ async function desenvolver(usuario, frase, meta) {            // devuelve la cla
   return aesDec(kek, u);                                        // GCM falla si la clave es incorrecta
 }
 
+/* ---------- código de recuperación (envuelve la misma clave maestra con un código de 20 caracteres) ---------- */
+function nuevoCodigoRec() {
+  let c = '';
+  while (c.length < 20) { for (const x of crypto.getRandomValues(new Uint8Array(32))) if (x < 240 && c.length < 20) c += REC_ALFABETO[x % 30]; }   // sin sesgo
+  return c.match(/.{4}/g).join('-');
+}
+const normRec = c => String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+async function envolverRec(codigo, raw, usuario) {
+  const sal = crypto.getRandomValues(new Uint8Array(16));
+  const kek = await derivarKEK(normRec(codigo), sal, ITER);
+  return { usuario, sal, iter: ITER, creado: Date.now(), ...(await aesEnc(kek, raw)) };
+}
+async function desenvolverRec(codigo, rec) { return aesDec(await derivarKEK(normRec(codigo), rec.sal, rec.iter || ITER), rec); }
+// Muestra el código una sola vez; no deja continuar hasta marcar «Ya lo anoté».
+function mostrarCodigoRec(codigo) {
+  return new Promise(res => {
+    const box = $('#modal-box'), chk = el('input', { type: 'checkbox', id: 'rec-ok' });
+    const btn = el('button', { class: 'btn', id: 'rec-continuar', text: 'Continuar', disabled: 'disabled', onclick: () => { $('#modal').hidden = true; box.replaceChildren(); res(); } });
+    chk.addEventListener('change', () => { btn.disabled = !chk.checked; });
+    box.replaceChildren(el('h2', { text: 'Código de recuperación', style: 'margin-top:0' }),
+      el('p', { text: 'Si olvida su clave, este código permite poner una clave nueva sin perder los datos. Anótelo en papel y guárdelo FUERA del celular (por ejemplo, en un sobre cerrado con el responsable del inventario).' }),
+      el('div', { class: 'code', id: 'rec-codigo', style: 'font-size:clamp(15px,5vw,22px);letter-spacing:.03em;white-space:nowrap;text-align:center;padding:14px 6px;border:2px dashed var(--border);border-radius:10px;user-select:all', text: codigo }),
+      el('p', { class: 'msg warn', text: 'No se volverá a mostrar. Quien tenga este código puede abrir los datos de este celular.' }),
+      el('label', { style: 'display:flex;gap:8px;align-items:center;text-transform:none;font-size:15px' }, chk, ' Ya lo anoté y lo guardé'),
+      el('div', { class: 'row', style: 'grid-template-columns:1fr;margin-top:12px' }, btn));
+    $('#modal').hidden = false;
+  });
+}
+
 /* ---------- estado ---------- */
 let sesion = null;     // { usuario, key }
 let S = null;          // datos descifrados en memoria
@@ -121,8 +155,9 @@ function nuevoEstado(maestro) {
   const bienes = new Map();
   const porInterno = new Map();
   maestro.bienes.forEach(b => { if (b.CodigoInterno) porInterno.set(normInterno(b.CodigoInterno), b.IDCodigoAntiguo); });
-  const porParte = new Map();   // Parte informática → códigos (puede repetirse: «DISTRO 2»)
-  maestro.bienes.forEach(b => { const k = limpiar(b.PARTEEQUIPO); if (k) { if (!porParte.has(k)) porParte.set(k, []); porParte.get(k).push(b.IDCodigoAntiguo); } });
+  const porParte = new Map(), porSerie = new Map();   // Parte informática / Serie → códigos (pueden repetirse: «DISTRO 2»)
+  const indexar = (m, k, c) => { if (k) { if (!m.has(k)) m.set(k, []); m.get(k).push(c); } };
+  maestro.bienes.forEach(b => { indexar(porParte, limpiar(b.PARTEEQUIPO), b.IDCodigoAntiguo); const sr = limpiar(b.SERIE); if (!SERIE_VACIA.has(sr)) indexar(porSerie, sr, b.IDCodigoAntiguo); });
   maestro.bienes.forEach(b => bienes.set(b.IDCodigoAntiguo, { ...b, Resultado: '', Nombre1: '', Ubicacion1: '', Ambiente1: '', CodigoBarras: '', Condicion: '', Estado: '', Situacion: '', Observaciones: '', FechaCaptura: 0, FechaGuardado: 0, Usuario: '', AvisoReloj: '' }));
   const nombres = new Set(maestro.catalogo.nombres), ubic = new Set(maestro.catalogo.ubicaciones), amb = new Set(maestro.catalogo.ambientes);
   const porUbic = new Map();
@@ -132,7 +167,7 @@ function nuevoEstado(maestro) {
   maestro.catalogo.pares.forEach(([u, a]) => par(u, a));
   const ord = s => [...s].filter(Boolean).sort((a, b) => a.localeCompare(b, 'es'));
   return {
-    bienes, porInterno, porParte, porBarra: new Map(), uso: new Map((maestro.catalogo.usos || []).map(([u, a, c]) => [sinTilde(u) + '|' + sinTilde(a), c])), info: maestro.info, historial: [], altas: [], ultimaCaptura: 0, relojDudoso: false,
+    bienes, porInterno, porParte, porSerie, porBarra: new Map(), uso: new Map((maestro.catalogo.usos || []).map(([u, a, c]) => [sinTilde(u) + '|' + sinTilde(a), c])), info: maestro.info, historial: [], altas: [], ultimaCaptura: 0, relojDudoso: false,
     cat: { estricto: !!est.pares, nombres: ord(nombres), ubicaciones: ord(ubic), ambientes: ord(amb), porUbic: new Map([...porUbic].map(([u, s]) => [u, ord(s)])) },
   };
 }
@@ -265,11 +300,13 @@ async function crearBase() {
     const K = await importarK(raw);
     const { resumen, total, ...maestro } = maestroCargado;
     const control = await encJSON(K, { ok: 'inventario-v5B' });
+    const codigoRec = nuevoCodigoRec(), recuperacion = await envolverRec(codigoRec, raw, u);
     await idbPut('maestro', { k: 'main', ...(await encJSON(K, maestro)) });
-    await idbPut('meta', { k: 'meta', ver: 1, iter: ITER, usuarios, control, creado: Date.now() });
+    await idbPut('meta', { k: 'meta', ver: 1, iter: ITER, usuarios, control, recuperacion, creado: Date.now() });
     raw.fill(0);
     try { if (navigator.storage && navigator.storage.persist) await navigator.storage.persist(); } catch (e) { /* opcional */ }
     unbusy(); maestroCargado = null; usuarioFijo = u;
+    await mostrarCodigoRec(codigoRec);
     iniciarLogin('Base creada. Ingrese con su clave.');
   } catch (e) { unbusy(); console.error(e); mensaje(msg, 'err', 'No se pudo crear la base: ' + (e.message || e)); }
 }
@@ -286,6 +323,90 @@ function iniciarLogin(info) {
   $('#login-info').textContent = 'Versión ' + APP_VER;
   pagina('login');
 }
+async function olvideClave() {
+  const u = userSel; if (!u) return;
+  const meta = await idbGet('meta', 'meta');
+  if (!meta || !meta.recuperacion) {
+    return dialogo('Olvidé mi clave', [el('p', { text: 'Este celular no tiene código de recuperación (la base se creó con una versión anterior y no se generó desde el menú).' }),
+      el('p', { text: 'La clave no se puede recuperar. Para volver a usar la app hay que borrar los datos del sitio en el navegador y configurar de nuevo; solo se conserva lo que ya se exportó a Excel. Vea INSTRUCCIONES, «Si alguien olvida la clave».' })], [{ t: 'Entendido', v: true }]);
+  }
+  const cod = el('input', { type: 'text', id: 'rec-in', autocomplete: 'off', autocapitalize: 'characters', spellcheck: 'false', placeholder: 'XXXX-XXXX-XXXX-XXXX-XXXX' });
+  const n1 = el('input', { type: 'password', id: 'rec-pw1', autocomplete: 'new-password', placeholder: 'Clave nueva' });
+  const n2 = el('input', { type: 'password', id: 'rec-pw2', autocomplete: 'new-password', placeholder: 'Repetir clave nueva', style: 'margin-top:6px' });
+  const msg = el('div', { id: 'rec-msg' });
+  for (;;) {
+    const ok = await dialogo('Olvidé mi clave', [el('p', { class: 'muted', text: `Escriba el código de recuperación que anotó al configurar este celular y una clave nueva (mínimo ${MIN_CLAVE} caracteres, no solo números). Los datos se conservan.` }),
+      el('label', { for: 'rec-in', text: 'Código de recuperación' }), cod, el('label', { for: 'rec-pw1', text: 'Clave nueva' }), n1, n2, msg],
+      [{ t: 'Cancelar', v: false, cls: 'sec' }, { t: 'Cambiar clave', v: true }]);
+    if (!ok) return;
+    const err = t => mensaje(msg, 'err', t);
+    const w = espera('rec_' + u); if (w) { err(`Demasiados intentos. Espere ${w} s.`); continue; }
+    if (normRec(cod.value).length !== 20) { err('El código tiene 20 letras y números (los guiones son opcionales).'); continue; }
+    if (n1.value.length < MIN_CLAVE || /^\d+$/.test(n1.value)) { err(`La clave nueva debe tener ${MIN_CLAVE}+ caracteres y no ser solo números.`); continue; }
+    if (n1.value !== n2.value) { err('Las claves nuevas no coinciden.'); continue; }
+    let raw;
+    try {
+      busy('Procesando…'); await tick();
+      try { raw = await desenvolverRec(cod.value, meta.recuperacion); } catch (e) { unbusy(); falla('rec_' + u); err('Código de recuperación incorrecto.'); continue; }
+      await decJSON(await importarK(raw), meta.control);   // confirma que la clave maestra es la de esta base
+      const sal = crypto.getRandomValues(new Uint8Array(16));
+      meta.usuarios[u] = { sal, ...(await aesEnc(await derivarKEK(n1.value, sal, meta.iter), raw)) };
+      await idbPut('meta', meta); exito('rec_' + u); exito(u); unbusy();
+      return iniciarLogin('Clave cambiada con el código de recuperación. Ingrese con su clave nueva. (El mismo código sigue sirviendo; puede generar otro en Menú › Código de recuperación.)');
+    } catch (e) { unbusy(); console.error(e); err('No se pudo cambiar la clave: ' + (e.message || e)); }
+    finally { if (raw) raw.fill(0); }
+  }
+}
+// Menú: crear (o reemplazar) el código de recuperación. Pide la clave actual.
+async function generarCodigoRec() {
+  const tiene = !!(metaCache && metaCache.recuperacion);
+  const clave = await pedirClave('Código de recuperación', (tiene ? 'Se generará un código NUEVO y el anterior dejará de servir. ' : '') + 'Escriba su clave actual.'); if (clave == null) return;
+  let raw;
+  try {
+    busy('Procesando…'); await tick();
+    const meta = await idbGet('meta', 'meta');
+    try { raw = await desenvolver(sesion.usuario, clave, meta); } catch (e) { unbusy(); return toast('La clave actual es incorrecta.'); }
+    const codigo = nuevoCodigoRec();
+    meta.recuperacion = await envolverRec(codigo, raw, sesion.usuario);
+    await idbPut('meta', meta); metaCache = meta; unbusy();
+    await mostrarCodigoRec(codigo); pintarAvisoRec(); toast('Código de recuperación guardado');
+  } catch (e) { unbusy(); console.error(e); toast('No se pudo generar: ' + (e.message || e)); }
+  finally { if (raw) raw.fill(0); }
+}
+function pintarAvisoRec() {
+  const c = $('#main-rec'); c.replaceChildren();
+  if (!metaCache || metaCache.recuperacion) return;
+  c.append(el('div', { class: 'msg warn' }, 'Este celular no tiene código de recuperación: si olvida la clave se pierden los datos no exportados. ',
+    el('button', { class: 'btn small', id: 'btn-crear-rec', style: 'width:auto;margin-top:6px', text: 'Crear código ahora', onclick: generarCodigoRec })));
+}
+
+/* ---------- recordatorio de exportar ---------- */
+function estadoExport() {
+  const ex = (metaCache && metaCache.exportado) || { t: 0, n: 0 };
+  const n = Math.min(ex.n, S.historial.length), pend = S.historial.length - n;
+  const desde = pend ? (S.historial[n].FechaGuardado || S.historial[n].FechaCaptura || Date.now()) : 0;
+  return { ultima: ex.t, pend, horas: pend ? (Date.now() - desde) / 3600000 : 0 };
+}
+function pintarRecordatorio() {
+  const c = $('#main-export'); if (!c) return; c.replaceChildren();
+  if (!S || !sesion) return;
+  const e = estadoExport();
+  if (!e.pend || (e.pend < EXPORT_REGS && e.horas < EXPORT_HORAS)) return;
+  const hace = e.horas >= 1 ? `hace ${Math.floor(e.horas)} h` : `hace ${Math.max(1, Math.round(e.horas * 60))} min`;
+  c.append(el('div', { class: 'msg warn', id: 'aviso-export' },
+    `Hay ${e.pend} registro${e.pend === 1 ? '' : 's'} sin exportar (el más antiguo ${hace}). ` + (e.ultima ? `Última exportación: ${fmt(e.ultima)}. ` : 'Aún no se ha exportado. ') + 'Exporte para no perderlos si se olvida la clave o el celular se daña. ',
+    el('button', { class: 'btn small', id: 'btn-export-ya', style: 'width:auto;margin-top:6px', text: 'Exportar ahora', onclick: () => exportar(false) })));
+}
+async function marcarExportado() {
+  try {
+    const meta = await idbGet('meta', 'meta');
+    meta.exportado = { t: Date.now(), n: S.historial.length };
+    await idbPut('meta', meta); metaCache = meta;
+  } catch (e) { console.error(e); }
+  pintarRecordatorio();
+}
+setInterval(() => { if (sesion && S && !$('#p-main').hidden) pintarRecordatorio(); }, 60000);
+
 function espera(u) { try { const f = JSON.parse(localStorage.getItem('fallos_' + u) || 'null'); if (f && f.hasta > Date.now()) return Math.ceil((f.hasta - Date.now()) / 1000); } catch (e) { /* sin acceso */ } return 0; }
 function falla(u) { try { const f = JSON.parse(localStorage.getItem('fallos_' + u) || '{"n":0}'); f.n++; f.hasta = f.n >= 5 ? Date.now() + Math.min(900, 30 * 2 ** (f.n - 5)) * 1000 : 0; localStorage.setItem('fallos_' + u, JSON.stringify(f)); } catch (e) { /* sin acceso */ } }
 function exito(u) { try { localStorage.removeItem('fallos_' + u); } catch (e) { /* sin acceso */ } }
@@ -360,7 +481,7 @@ function avisoReloj(capturadoEn) {
 function abrirPrincipal() {
   $('#top-user').textContent = 'Usuario: ' + sesion.usuario;
   $('#top-sub').textContent = `${S.info.archivo} · ${S.bienes.size} bienes`;
-  pintarAviso(''); pintarStats(); pagina('main'); reiniciarInactividad();
+  pintarAviso(''); pintarStats(); pintarAvisoRec(); llenarFiltroNombre(); pintarModoBusqueda(); pagina('main'); reiniciarInactividad();
   $('#sel-bloqueo').value = String(minBloqueo());
   iniciarCamara();
 }
@@ -372,6 +493,7 @@ function contar() {
 function pintarStats() {
   const c = contar(), s = $('#stats'); s.replaceChildren();
   [['Correctos', c.ok], ['Incorrectos', c.mal], ['Pendientes', c.pend], ['Altas', c.altas]].forEach(([k, v]) => s.append(el('div', {}, el('b', { text: String(v) }), el('span', { text: k }))));
+  pintarRecordatorio();
 }
 
 /* ---------- señales ---------- */
@@ -391,25 +513,80 @@ function buscarBien(c) { return S.bienes.get(c) || S.bienes.get(S.porInterno.get
 // Búsqueda por Parte informática (PARTEEQUIPO); se usa solo si el código no es IDCodigoAntiguo, ID del bien ni código de barras asociado.
 function buscarPorParte(c) { return ((S.porParte && S.porParte.get(limpiar(c))) || []).map(k => S.bienes.get(k)).filter(Boolean); }
 // Varios bienes con la misma Parte informática: el usuario elige uno.
-function elegirBien(parte, lista) {
+function elegirBien(titulo, lista, texto) {
   return new Promise(res => {
     const box = $('#modal-box'), cerrar = v => { $('#modal').hidden = true; res(v); };
     const items = lista.map(b => el('button', { class: 'btn sec elegir', style: 'text-align:left;margin-top:6px', onclick: () => cerrar(b) },
       el('b', { text: (b.CodigoInterno || b.IDCodigoAntiguo) + ' · ' + b.IDCodigoAntiguo }), el('br'),
       el('span', { text: (b.Descripcion || '').slice(0, 70) + (b.SERIE ? ' · Serie ' + b.SERIE : '') }), el('br'),
       el('small', { text: [b.Nombre, b.Ambiente].filter(Boolean).join(' · ') + (b.Resultado ? ' · ya inventariado' : '') })));
-    box.replaceChildren(el('h2', { text: 'Parte informática ' + parte, style: 'margin-top:0' }),
-      el('p', { text: lista.length + ' bienes tienen esta Parte informática. Elija el que tiene delante:' }),
+    box.replaceChildren(el('h2', { text: titulo, style: 'margin-top:0' }),
+      el('p', { text: texto || (lista.length + ' bienes tienen esta Parte informática. Elija el que tiene delante:') }),
       el('div', { style: 'max-height:55vh;overflow:auto' }, ...items),
       el('div', { class: 'row', style: 'margin-top:14px' }, el('button', { class: 'btn', text: 'Cancelar', onclick: () => cerrar(null) })));
     $('#modal').hidden = false;
   });
 }
 async function abrirPorParte(lista, codigo, capturadoEn, origen) {
-  const bien = lista.length === 1 ? lista[0] : await elegirBien(codigo, lista);
+  const bien = lista.length === 1 ? lista[0] : await elegirBien('Parte informática ' + codigo, lista);
   if (!bien) return;
   señal(bien.Baja === '1' ? 'baja' : 'ok'); abrirFicha(bien, capturadoEn, origen, '');
 }
+/* ---------- búsqueda manual: por Código, Serie o Parte informática, con filtro por Nombre ---------- */
+function llenarFiltroNombre() {
+  const sel = $('#filtro-nombre'), previo = sel.value, omitir = new Set(OMITIR_FILTRO.map(limpiar)), cuenta = new Map();
+  S.bienes.forEach(b => { if (b.Nombre && !omitir.has(limpiar(b.Nombre))) cuenta.set(b.Nombre, (cuenta.get(b.Nombre) || 0) + 1); });
+  sel.replaceChildren(el('option', { value: '', text: 'Todos los nombres' }),
+    ...[...cuenta.keys()].sort((a, b) => a.localeCompare(b, 'es')).map(n => el('option', { value: n, text: `${n} (${cuenta.get(n)})` })));
+  sel.value = cuenta.has(previo) ? previo : '';
+}
+function pintarModoBusqueda() {
+  const m = $('#buscar-por').value;
+  $('#manual').placeholder = m === 'serie' ? 'Serie, p. ej. MXL3210XDV' : m === 'parte' ? 'Parte informática, p. ej. CS487' : '64.620.0022 o 12751';
+  mensaje($('#buscar-msg'), 'info', '');
+}
+// Coincidencia exacta (sin mayúsculas ni espacios); si no hay, las que contienen el texto (desde 3 caracteres).
+function buscarEnCampo(campo, texto) {
+  const k = limpiar(texto), indice = campo === 'SERIE' ? S.porSerie : S.porParte;
+  if (!k || (campo === 'SERIE' && SERIE_VACIA.has(k))) return [];
+  const exactos = ((indice && indice.get(k)) || []).map(c => S.bienes.get(c)).filter(Boolean);
+  if (exactos.length || k.length < 3) return exactos;
+  const r = []; S.bienes.forEach(b => { const v = limpiar(b[campo]); if (v && v.includes(k) && !(campo === 'SERIE' && SERIE_VACIA.has(v))) r.push(b); });
+  return r;
+}
+async function buscarManual(texto) {
+  if (!sesion || overlayAbierto()) return;
+  const modo = $('#buscar-por').value, nombre = $('#filtro-nombre').value, msg = $('#buscar-msg');
+  mensaje(msg, 'info', '');
+  if (modo === 'codigo' && !nombre) return alLeer(texto, 'manual');   // igual que antes
+  const capturadoEn = Date.now(); reiniciarInactividad();
+  const v = limpiar(texto); if (!v) return;
+  const deNombre = b => !nombre || b.Nombre === nombre, aNombre = nombre ? ' a nombre de ' + nombre : '';
+  if (modo === 'codigo') {
+    const bien = buscarBien(v);
+    if (bien) {
+      if (!deNombre(bien)) {
+        const abrir = await dialogo('Otro responsable', [el('p', { text: `El bien ${bien.CodigoInterno || bien.IDCodigoAntiguo} (${bien.IDCodigoAntiguo}) está a nombre de ${bien.Nombre || '(sin nombre)'}, no de ${nombre}.` })], [{ t: 'Cancelar', v: false, cls: 'sec' }, { t: 'Abrir igual', v: true }]);
+        if (!abrir) return;
+      }
+      señal(bien.Baja === '1' ? 'baja' : 'ok'); return abrirFicha(bien, capturadoEn, 'manual', '');
+    }
+    const lp = buscarPorParte(v).filter(deNombre);
+    if (lp.length) return abrirPorParte(lp, v, capturadoEn, 'manual');
+    señal('no'); return abrirAlta(v, capturadoEn, 'manual');
+  }
+  const campo = modo === 'serie' ? 'SERIE' : 'PARTEEQUIPO', etiqueta = modo === 'serie' ? 'Serie' : 'Parte informática';
+  if (campo === 'SERIE' && SERIE_VACIA.has(v)) return mensaje(msg, 'err', `«${texto.trim()}» no es una serie que se pueda buscar.`);
+  const todos = buscarEnCampo(campo, v), lista = todos.filter(deNombre);
+  if (!lista.length) { señal('no'); return mensaje(msg, 'err', `No hay bienes con ${etiqueta} «${texto.trim()}»${aNombre}.` + (todos.length ? ` (${todos.length} a nombre de otras personas)` : '')); }
+  let bien = lista[0];
+  if (lista.length > 1) {
+    bien = await elegirBien(`${etiqueta} ${texto.trim()}`, lista.slice(0, LISTA_MAX), `${lista.length} bienes${aNombre} coinciden` + (lista.length > LISTA_MAX ? ` (se muestran los primeros ${LISTA_MAX}; escriba más caracteres o filtre por Nombre)` : '') + '. Elija el que tiene delante:');
+    if (!bien) return;
+  }
+  señal(bien.Baja === '1' ? 'baja' : 'ok'); abrirFicha(bien, capturadoEn, 'manual', '');
+}
+
 let ultimo = { codigo: '', t: 0 };
 function alLeer(texto, origen) {
   if (!sesion || overlayAbierto()) return;
@@ -638,8 +815,9 @@ function buscarImpreso() {
    ============================================================ */
 function abrirMenu() {
   const c = contar(), r = $('#menu-resumen'); r.replaceChildren();
-  const t = el('table');
-  [['Bienes en el maestro', c.total], ['Correctos', c.ok], ['Incorrectos', c.mal], ['Pendientes (faltantes si termina hoy)', c.pend], ['Altas (sobrantes)', c.altas], ['Registros en el historial', S.historial.length]]
+  const t = el('table'), ex = estadoExport();
+  $('#btn-recup').textContent = metaCache && metaCache.recuperacion ? 'Generar nuevo código de recuperación' : 'Crear código de recuperación';
+  [['Bienes en el maestro', c.total], ['Correctos', c.ok], ['Incorrectos', c.mal], ['Pendientes (faltantes si termina hoy)', c.pend], ['Altas (sobrantes)', c.altas], ['Registros en el historial', S.historial.length], ['Última exportación', ex.ultima ? fmt(ex.ultima) : 'nunca'], ['Registros sin exportar', ex.pend]]
     .forEach(([k, v]) => t.append(el('tr', {}, el('td', { text: k }), el('td', { text: String(v) }))));
   r.append(t);
   const u = $('#menu-ultimos'); u.replaceChildren();
@@ -697,11 +875,11 @@ async function exportar(compartir) {
     unbusy();
     if (compartir) {
       const file = new File([blob], nombre, { type: blob.type });
-      if (navigator.canShare && navigator.canShare({ files: [file] })) { try { await navigator.share({ files: [file], title: nombre }); return; } catch (e) { if (e.name === 'AbortError') return; } }
+      if (navigator.canShare && navigator.canShare({ files: [file] })) { try { await navigator.share({ files: [file], title: nombre }); await marcarExportado(); return; } catch (e) { if (e.name === 'AbortError') return; } }
       toast('Compartir no está disponible; se descargará.');
     }
     const a = el('a', { href: URL.createObjectURL(blob), download: nombre }); document.body.append(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 30000); toast('Excel generado: ' + nombre);
+    setTimeout(() => URL.revokeObjectURL(a.href), 30000); toast('Excel generado: ' + nombre); await marcarExportado();
   } catch (e) { unbusy(); console.error(e); toast('Error al exportar: ' + (e.message || e)); }
 }
 
@@ -846,7 +1024,9 @@ function conectar() {
   $('#btn-menu-cerrar').addEventListener('click', () => overlay(null));
   $('#btn-cam').addEventListener('click', () => { if (stream || reader) { camQuiere = false; detenerCamara(); } else iniciarCamara(); });
   $('#btn-torch').addEventListener('click', linterna);
-  const manual = () => { const v = $('#manual').value; if (v.trim()) { $('#manual').value = ''; alLeer(v, 'manual'); } };
+  const manual = () => { const v = $('#manual').value; if (v.trim()) { $('#manual').value = ''; buscarManual(v); } };
+  $('#buscar-por').addEventListener('change', pintarModoBusqueda);
+  $('#filtro-nombre').addEventListener('change', () => mensaje($('#buscar-msg'), 'info', ''));
   $('#btn-manual').addEventListener('click', manual);
   $('#manual').addEventListener('keydown', e => { if (e.key === 'Enter') manual(); });
   $('#btn-correcto').addEventListener('click', correcto);
@@ -863,6 +1043,8 @@ function conectar() {
   ['#rep-sel', '#rep-ubi', '#rep-amb', '#rep-est'].forEach(x => $(x).addEventListener('change', () => pintarReporte(false))); $('#btn-rep-mail').addEventListener('click', enviarReporteEmail); $('#btn-rep-xlsx').addEventListener('click', exportarReporte);
   $('#btn-share').addEventListener('click', () => exportar(true));
   $('#btn-cambiar').addEventListener('click', cambiarClave);
+  $('#btn-recup').addEventListener('click', generarCodigoRec);
+  $('#btn-olvide').addEventListener('click', olvideClave);
   $('#btn-borrar').addEventListener('click', borrarTodo);
   $('#sel-bloqueo').addEventListener('change', e => { try { localStorage.setItem('bloqueoMin', e.target.value); } catch (x) { /* sin acceso */ } reiniciarInactividad(); toast('Bloqueo: ' + e.target.value + ' min'); });
 }
